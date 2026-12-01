@@ -2,6 +2,8 @@ package za.co.driverprofit.assistant
 
 import android.accessibilityservice.AccessibilityService
 import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.SystemClock
@@ -94,10 +96,15 @@ class OfferAccessibilityService : AccessibilityService() {
                     val capturedBitmap = bitmap
                     recognizer.process(InputImage.fromBitmap(capturedBitmap, 0))
                         .addOnSuccessListener { visionText ->
-                            val text = visionText.text.trim()
+                            // Use the spatial colour around OCR route values: blue = pickup, green = passenger trip.
+                            // Weak colour evidence is left unlabelled so the parser safely requests confirmation.
+                            val text = annotateRouteLegs(capturedBitmap, visionText).trim()
                             if (text.isNotBlank()) {
                                 val offer = parseOffer(text)
-                                if (offer != null) { if (offer.decision == "CHECK DETAILS") showOverlay(offer) else publishIfNew("OCR:$text", offer) }
+                                if (offer != null) {
+                                    if (offer.decision == "CHECK DETAILS") showOverlay(offer)
+                                    else publishIfNew("OCR:$text", offer)
+                                }
                             }
                         }
                         .addOnCompleteListener {
@@ -113,6 +120,61 @@ class OfferAccessibilityService : AccessibilityService() {
         } catch (_: Exception) {
             captureInProgress = false
         }
+    }
+
+    private fun annotateRouteLegs(bitmap: Bitmap, visionText: com.google.mlkit.vision.text.Text): String {
+        return visionText.textBlocks.joinToString("\n") { block ->
+            block.lines.joinToString("\n") { line ->
+                val valueText = line.text
+                val isRouteValue = Regex("\\d+(?:[.,]\\d+)?\\s?(?:km|kms|mi|min|mins|minutes)", RegexOption.IGNORE_CASE)
+                    .containsMatchIn(valueText)
+                val bounds = line.boundingBox
+                val visualLeg = if (isRouteValue && bounds != null) classifyRoutePill(bitmap, bounds) else "unknown"
+                when (visualLeg) {
+                    "pickup" -> "$valueText [BLUE PICKUP LEG]"
+                    "trip" -> "$valueText [GREEN PASSENGER TRIP LEG]"
+                    else -> valueText
+                }
+            }
+        }
+    }
+
+    /**
+     * Samples the ring around a route-value text line. A conservative threshold
+     * avoids assigning a leg when the surrounding pixels are ambiguous.
+     */
+    private fun classifyRoutePill(bitmap: Bitmap, textBounds: Rect): String {
+        val outer = Rect(textBounds).apply { inset(-22, -18) }
+        val inner = Rect(textBounds).apply { inset(-4, -3) }
+        outer.intersect(0, 0, bitmap.width, bitmap.height)
+        if (outer.isEmpty) return "unknown"
+
+        var blue = 0
+        var green = 0
+        var samples = 0
+        val hsv = FloatArray(3)
+        var y = outer.top
+        while (y < outer.bottom) {
+            var x = outer.left
+            while (x < outer.right) {
+                if (x < inner.left || x >= inner.right || y < inner.top || y >= inner.bottom) {
+                    Color.colorToHSV(bitmap.getPixel(x, y), hsv)
+                    if (hsv[1] > 0.38f && hsv[2] > 0.35f) {
+                        val hue = hsv[0]
+                        if (hue in 190f..250f) blue++
+                        if (hue in 78f..165f) green++
+                    }
+                    samples++
+                }
+                x += 2
+            }
+            y += 2
+        }
+        if (samples < 20) return "unknown"
+        val dominant = maxOf(blue, green)
+        val secondary = minOf(blue, green)
+        if (dominant < 8 || dominant < secondary * 1.35) return "unknown"
+        return if (blue > green) "pickup" else "trip"
     }
 
     private fun collectText(node: AccessibilityNodeInfo, out: StringBuilder) {
