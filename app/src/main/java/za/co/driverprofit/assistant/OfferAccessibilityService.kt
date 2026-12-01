@@ -257,16 +257,25 @@ private object OfferParser {
             totalMinutes <= 30.0 -> 110.0 + (totalMinutes - 25.0) * 6.0
             else -> 140.0 * (totalMinutes / 30.0)
         }
+        val shortfall = minimumNet - estimatedNet
         val decision = when {
-            estimatedNet <= 0 || estimatedNet < minimumNet -> "DECLINE"
-            else -> "ACCEPT"
+            estimatedNet >= minimumNet -> "ACCEPT"
+            estimatedNet > 0 && shortfall <= 20.0 -> "NEGOTIATE"
+            else -> "DECLINE"
         }
         val summary = String.format(Locale.US,
             "Pickup %.1f km / %.0f min • Passenger trip %.1f km / %.0f min • TOTAL %.1f km / %.0f min",
             pickupKm!!, pickupMin!!, tripKm!!, tripMin!!, totalKm, totalMinutes)
-        val reason = String.format(Locale.US,
-            "Est. net R%.2f • minimum target R%.0f • running cost R%.2f • net R%.0f/hour",
-            estimatedNet, minimumNet, estimatedCost, hourlyNet)
+        val reason = if (decision == "NEGOTIATE") {
+            val counterFare = fareAmount + shortfall
+            String.format(Locale.US,
+                "Offer R%.2f • counter at about R%.2f • estimated net then meets R%.0f target • cost R%.2f",
+                fareAmount, counterFare, minimumNet, estimatedCost)
+        } else {
+            String.format(Locale.US,
+                "Est. net R%.2f • minimum target R%.0f • running cost R%.2f • net R%.0f/hour",
+                estimatedNet, minimumNet, estimatedCost, hourlyNet)
+        }
         val record = TripRecord(
             timestamp = System.currentTimeMillis(),
             fare = fareAmount,
