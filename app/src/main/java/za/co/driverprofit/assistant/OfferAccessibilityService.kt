@@ -2,6 +2,8 @@ package za.co.driverprofit.assistant
 
 import android.accessibilityservice.AccessibilityService
 import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.SystemClock
@@ -94,10 +96,15 @@ class OfferAccessibilityService : AccessibilityService() {
                     val capturedBitmap = bitmap
                     recognizer.process(InputImage.fromBitmap(capturedBitmap, 0))
                         .addOnSuccessListener { visionText ->
-                            val text = visionText.text.trim()
+                            // Use the spatial colour around OCR route values: blue = pickup, green = passenger trip.
+                            // Weak colour evidence is left unlabelled so the parser safely requests confirmation.
+                            val text = annotateRouteLegs(capturedBitmap, visionText).trim()
                             if (text.isNotBlank()) {
                                 val offer = parseOffer(text)
-                                if (offer != null) { if (offer.decision == "CHECK DETAILS") showOverlay(offer) else publishIfNew("OCR:$text", offer) }
+                                if (offer != null) {
+                                    if (offer.decision == "CHECK DETAILS") showOverlay(offer)
+                                    else publishIfNew("OCR:$text", offer)
+                                }
                             }
                         }
                         .addOnCompleteListener {
@@ -113,6 +120,61 @@ class OfferAccessibilityService : AccessibilityService() {
         } catch (_: Exception) {
             captureInProgress = false
         }
+    }
+
+    private fun annotateRouteLegs(bitmap: Bitmap, visionText: com.google.mlkit.vision.text.Text): String {
+        return visionText.textBlocks.joinToString("\n") { block ->
+            block.lines.joinToString("\n") { line ->
+                val valueText = line.text
+                val isRouteValue = Regex("\\d+(?:[.,]\\d+)?\\s?(?:km|kms|mi|min|mins|minutes)", RegexOption.IGNORE_CASE)
+                    .containsMatchIn(valueText)
+                val bounds = line.boundingBox
+                val visualLeg = if (isRouteValue && bounds != null) classifyRoutePill(bitmap, bounds) else "unknown"
+                when (visualLeg) {
+                    "pickup" -> "$valueText [BLUE PICKUP LEG]"
+                    "trip" -> "$valueText [GREEN PASSENGER TRIP LEG]"
+                    else -> valueText
+                }
+            }
+        }
+    }
+
+    /**
+     * Samples the ring around a route-value text line. A conservative threshold
+     * avoids assigning a leg when the surrounding pixels are ambiguous.
+     */
+    private fun classifyRoutePill(bitmap: Bitmap, textBounds: Rect): String {
+        val outer = Rect(textBounds).apply { inset(-22, -18) }
+        val inner = Rect(textBounds).apply { inset(-4, -3) }
+        outer.intersect(0, 0, bitmap.width, bitmap.height)
+        if (outer.isEmpty) return "unknown"
+
+        var blue = 0
+        var green = 0
+        var samples = 0
+        val hsv = FloatArray(3)
+        var y = outer.top
+        while (y < outer.bottom) {
+            var x = outer.left
+            while (x < outer.right) {
+                if (x < inner.left || x >= inner.right || y < inner.top || y >= inner.bottom) {
+                    Color.colorToHSV(bitmap.getPixel(x, y), hsv)
+                    if (hsv[1] > 0.38f && hsv[2] > 0.35f) {
+                        val hue = hsv[0]
+                        if (hue in 190f..250f) blue++
+                        if (hue in 78f..165f) green++
+                    }
+                    samples++
+                }
+                x += 2
+            }
+            y += 2
+        }
+        if (samples < 20) return "unknown"
+        val dominant = maxOf(blue, green)
+        val secondary = minOf(blue, green)
+        if (dominant < 8 || dominant < secondary * 1.35) return "unknown"
+        return if (blue > green) "pickup" else "trip"
     }
 
     private fun collectText(node: AccessibilityNodeInfo, out: StringBuilder) {
@@ -135,7 +197,13 @@ class OfferAccessibilityService : AccessibilityService() {
             textSize = 14f
             setTextColor(0xFFFFFFFF.toInt())
             setPadding(24, 18, 24, 18)
-            setBackgroundColor(0xEE17324D.toInt())
+            setBackgroundColor(when (offer.decision) {
+                "ACCEPT" -> 0xEE16803C.toInt()
+                "NEGOTIATE" -> 0xEEF2C94C.toInt()
+                "DECLINE", "AVOID AREA" -> 0xEED32F2F.toInt()
+                else -> 0xEE4B5563.toInt()
+            })
+            if (offer.decision == "NEGOTIATE") setTextColor(0xFF17202A.toInt())
         }
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -179,78 +247,103 @@ private object OfferParser {
     )
 
     private val distanceRegex = Regex("(\\d+(?:[.,]\\d+)?)\\s?km", RegexOption.IGNORE_CASE)
-    private val durationRegex = Regex("(\\d+)\\s?(?:min|mins|minutes)", RegexOption.IGNORE_CASE)
+    private val durationRegex = Regex("(\\d+(?:[.,]\\d+)?)\\s?(?:min|mins|minutes)", RegexOption.IGNORE_CASE)
+    private val pickupWords = listOf("pickup", "pick-up", "to passenger", "approach", "driver to")
+    private val tripWords = listOf("trip", "destination", "drop-off", "dropoff", "passenger ride", "ride distance", "to destination")
+
+    private fun leg(line: String): String {
+        val s = line.lowercase(Locale.ROOT)
+        return when {
+            pickupWords.any { s.contains(it) } -> "pickup"
+            tripWords.any { s.contains(it) } -> "trip"
+            else -> "unknown"
+        }
+    }
 
     fun parse(raw: String, costPerKm: Double): Offer? {
         val normalized = raw.replace(',', '.')
         val moneyMatch = Regex("(R\\s?\\d+(?:\\.\\d{1,2})?|\\d+(?:\\.\\d{1,2})?\\s?ZAR)", RegexOption.IGNORE_CASE).find(normalized)
             ?: return null
         val fareAmount = Regex("\\d+(?:\\.\\d{1,2})?").find(moneyMatch.value)?.value?.toDoubleOrNull() ?: return null
-        val lines = normalized.lines()
+
         var pickupKm: Double? = null
         var tripKm: Double? = null
-        val unlabeled = mutableListOf<Double>()
+        var pickupMin: Double? = null
+        var tripMin: Double? = null
+        val unknownDistances = mutableListOf<Double>()
+        val unknownDurations = mutableListOf<Double>()
 
-        lines.forEach { line ->
-            val match = distanceRegex.find(line) ?: return@forEach
-            val km = match.groupValues[1].toDoubleOrNull() ?: return@forEach
-            val lower = line.lowercase(Locale.ROOT)
-            when {
-                listOf("pickup", "pick-up", "to passenger", "approach").any { lower.contains(it) } -> pickupKm = km
-                listOf("trip", "destination", "drop-off", "dropoff", "ride distance").any { lower.contains(it) } -> tripKm = km
-                else -> unlabeled.add(km)
+        normalized.lines().forEach { line ->
+            val type = leg(line)
+            distanceRegex.find(line)?.groupValues?.get(1)?.toDoubleOrNull()?.let { value ->
+                when (type) {
+                    "pickup" -> pickupKm = value
+                    "trip" -> tripKm = value
+                    else -> unknownDistances.add(value)
+                }
+            }
+            durationRegex.find(line)?.groupValues?.get(1)?.toDoubleOrNull()?.let { value ->
+                when (type) {
+                    "pickup" -> pickupMin = value
+                    "trip" -> tripMin = value
+                    else -> unknownDurations.add(value)
+                }
             }
         }
 
-        if (tripKm == null && unlabeled.size == 1) tripKm = unlabeled.first()
-        if (tripKm == null && unlabeled.isEmpty()) {
-            val all = distanceRegex.findAll(normalized).mapNotNull { it.groupValues[1].toDoubleOrNull() }.toList()
-            if (all.size == 1) tripKm = all.first()
+        // Never infer blue pickup vs green passenger-trip from OCR order alone.
+        // The colours are visual evidence and plain OCR text does not preserve them.
+        if (unknownDistances.isNotEmpty() || unknownDurations.isNotEmpty()) {
+            return Offer(moneyMatch.value, "Pickup and passenger trip need separate confirmation", "CHECK DETAILS",
+                "OCR found unlabelled route values. It cannot safely identify the blue pickup leg and green passenger-trip leg from text order alone.")
         }
-        if (pickupKm == null && tripKm != null && unlabeled.size >= 2) {
-            return Offer(moneyMatch.value, "Multiple distances detected", "CHECK DETAILS",
-                "Could not reliably distinguish pickup distance from trip distance")
-        }
-        if (tripKm == null && unlabeled.size > 1) {
-            return Offer(moneyMatch.value, unlabeled.joinToString(" + ") { "${it} km" }, "CHECK DETAILS",
-                "Multiple unlabelled distances — verify pickup and trip distance")
+        if (pickupKm == null || tripKm == null || pickupMin == null || tripMin == null ||
+            pickupKm!! < 0 || tripKm!! <= 0 || pickupMin!! < 0 || tripMin!! <= 0) {
+            return Offer(moneyMatch.value, "Pickup leg + passenger trip leg", "CHECK DETAILS",
+                "Both legs must be identified separately: blue = driver-to-pickup; green = pickup-to-drop-off. Missing distance or time means no ACCEPT recommendation.")
         }
 
-        val minutes = durationRegex.find(normalized)?.groupValues?.get(1)?.toDoubleOrNull()
-        val totalKm = (pickupKm ?: 0.0) + (tripKm ?: 0.0)
-        val summary = buildList {
-            pickupKm?.let { add("Pickup ${String.format(Locale.US, "%.1f", it)} km") }
-            tripKm?.let { add("Trip ${String.format(Locale.US, "%.1f", it)} km") }
-            if (minutes != null) add("${minutes.toInt()} min")
-        }.joinToString(" • ")
-
-        if (tripKm == null || minutes == null || minutes <= 0 || totalKm <= 0) {
-            return Offer(moneyMatch.value, summary.ifBlank { "Offer detected" }, "CHECK DETAILS",
-                "Trip distance or duration is missing — no reliable profit estimate")
+        val totalKm = pickupKm!! + tripKm!!
+        val totalMinutes = pickupMin!! + tripMin!!
+        if (totalKm <= 0 || totalMinutes <= 0) {
+            return Offer(moneyMatch.value, "Invalid route values", "CHECK DETAILS", "Route distance or combined time is not valid.")
         }
+
         val estimatedCost = totalKm * costPerKm
         val estimatedNet = fareAmount - estimatedCost
-        val hourlyNet = estimatedNet / (minutes / 60.0)
-        // Use the top of the user's target bands as the decision threshold:
-        // R70 at 15 min, R90 at 20 min, R110 at 25 min, and R140 at 30 min.
+        val hourlyNet = estimatedNet / (totalMinutes / 60.0)
         val minimumNet = when {
-            minutes <= 15.0 -> 70.0
-            minutes <= 20.0 -> 70.0 + (minutes - 15.0) * 4.0
-            minutes <= 25.0 -> 90.0 + (minutes - 20.0) * 4.0
-            minutes <= 30.0 -> 110.0 + (minutes - 25.0) * 6.0
-            else -> 140.0 * (minutes / 30.0)
+            totalMinutes <= 15.0 -> 70.0
+            totalMinutes <= 20.0 -> 70.0 + (totalMinutes - 15.0) * 4.0
+            totalMinutes <= 25.0 -> 90.0 + (totalMinutes - 20.0) * 4.0
+            totalMinutes <= 30.0 -> 110.0 + (totalMinutes - 25.0) * 6.0
+            else -> 140.0 * (totalMinutes / 30.0)
         }
+        val shortfall = minimumNet - estimatedNet
         val decision = when {
-            estimatedNet <= 0 || estimatedNet < minimumNet -> "DECLINE"
-            else -> "ACCEPT"
+            estimatedNet >= minimumNet -> "ACCEPT"
+            estimatedNet > 0 && shortfall <= 20.0 -> "NEGOTIATE"
+            else -> "DECLINE"
         }
-        val reason = String.format(Locale.US, "Est. net R%.2f • target R%.0f • cost R%.2f • R%.0f net/hour", estimatedNet, minimumNet, estimatedCost, hourlyNet)
+        val summary = String.format(Locale.US,
+            "Pickup %.1f km / %.0f min • Passenger trip %.1f km / %.0f min • TOTAL %.1f km / %.0f min",
+            pickupKm!!, pickupMin!!, tripKm!!, tripMin!!, totalKm, totalMinutes)
+        val reason = if (decision == "NEGOTIATE") {
+            val counterFare = fareAmount + shortfall
+            String.format(Locale.US,
+                "Offer R%.2f • counter at about R%.2f • estimated net then meets R%.0f target • cost R%.2f",
+                fareAmount, counterFare, minimumNet, estimatedCost)
+        } else {
+            String.format(Locale.US,
+                "Est. net R%.2f • minimum target R%.0f • running cost R%.2f • net R%.0f/hour",
+                estimatedNet, minimumNet, estimatedCost, hourlyNet)
+        }
         val record = TripRecord(
             timestamp = System.currentTimeMillis(),
             fare = fareAmount,
             pickupKm = pickupKm,
             tripKm = tripKm,
-            minutes = minutes,
+            minutes = totalMinutes,
             totalKm = totalKm,
             estimatedCost = estimatedCost,
             estimatedNet = estimatedNet,
